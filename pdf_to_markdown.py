@@ -251,12 +251,31 @@ def extract_tables(page: Any, words: list[Word], config: Config,
     return blocks, [w for w in words if w["id"] not in consumed]
 
 
+# Turkish legislation (mevzuat) markers. Upper-case MADDE only: lower-case "madde"
+# is how running text refers to other articles ("25 inci maddesine göre").
+TR_SECTION = re.compile(r"[A-ZÇĞİÖŞÜ]+(?:\s+[A-ZÇĞİÖŞÜ]+)?\s+BÖLÜM")
+TR_ARTICLE = re.compile(r"((?:(?:GEÇİCİ|EK)\s+)?MADDE\s+\d+(?:/[A-ZÇĞİÖŞÜ])?)\s*[-–—]")
+INLINE_MARKER = re.compile(
+    r"^((?:(?:GEÇİCİ|EK)\s+)?MADDE\s+\d+(?:/[A-ZÇĞİÖŞÜ])?\s*[-–—]"
+    r"|\(\d+\)|\d+\.|\d+\)|\([a-z]+\)|[a-zçğıöşü]\))\s+(\S.*)$")
+
+
+def split_marker(text: str) -> tuple[str, str] | None:
+    """Split a leading legal marker from the body that follows it on the same line."""
+    match = INLINE_MARKER.match(text)
+    return (match.group(1), match.group(2)) if match else None
+
+
 def heading_level(text: str, context: dict[str, str]) -> int | None:
     """Recognize anchored legal markers; never match inline article references."""
     if re.fullmatch(r"(?:CHAPTER|TITLE|PART|ANNEX)\s+[IVXLCDM\d]+(?:\s*[:–—-].*)?",
                     text, re.IGNORECASE):
         return 1
+    if TR_SECTION.fullmatch(text):
+        return 1
     if re.fullmatch(r"Article\s+\d+(?:\.\d+)*[a-z]?", text, re.IGNORECASE):
+        return 2
+    if TR_ARTICLE.match(text):
         return 2
     if re.match(r"^\d+\.\d+(?:\.\d+)*\s+\S", text):
         return min(3, text.split()[0].count(".") + 1)
@@ -268,6 +287,10 @@ def heading_level(text: str, context: dict[str, str]) -> int | None:
         if re.fullmatch(r"[ivxlcdm]+", value) and (len(value) > 1 or "4" in context):
             return 5
         return 4
+    if re.match(r"^[a-zçğıöşü]\)\s+", text):
+        return 4
+    if re.match(r"^\d+\)\s+", text):
+        return 5 if "4" in context else 4
     return None
 
 
@@ -289,7 +312,7 @@ def text_blocks(words: list[Word], config: Config, issues: list[str]) -> list[Bl
             issues.append("possible_columns_or_unruled_table")
         special = heading_level(value, {}) is not None
         previous_special = (previous is not None and heading_level(text_of(previous), {}) is not None
-                            and not re.match(r"^(?:\(\d+\)|\d+\.|\([a-z]+\))\s+", text_of(previous)))
+                            and split_marker(text_of(previous)) is None)
         if current and (gap > size * 0.65 or special or previous_special or large_horizontal_gap):
             result.append(Block("text", current, "", bounds(current)))
             current = []
@@ -309,19 +332,25 @@ def assemble_blocks(blocks: list[Block], context: dict[str, str], issues: list[s
             value = text_of(block.words)
             level = heading_level(value, context)
             if level:
-                clause = re.match(r"^(\(\d+\)|\d+\.|\([a-z]+\))\s+(.*)$", value)
-                title = clause.group(1) if clause else value
+                clause = split_marker(value)
+                title = clause[0] if clause else value
                 if clause and re.match(r"^\([ivxlcdm]\)$", title):
                     issues.append("ambiguous_single_roman_or_letter_marker")
+                if title == "1)" and context.get("4") == "k)":
+                    issues.append("ambiguous_digit_one_or_letter_l_marker")
                 for key in list(context):
                     if int(key) >= level:
                         del context[key]
-                context[str(level)] = title
+                article = TR_ARTICLE.match(title)
+                context[str(level)] = article.group(1) if article else title
                 block.kind = "heading"
                 block.metadata["level"] = level
                 block.markdown = "#" * level + " " + escape_text(title)
                 if clause:
-                    block.markdown += "\n\n" + escape_text(clause.group(2))
+                    block.markdown += "\n\n" + escape_text(clause[1])
+                    first_clause = re.match(r"\(\d+\)(?=\s)", clause[1])
+                    if article and first_clause:
+                        context["3"] = first_clause.group(0)
             else:
                 block.markdown = escape_text(value)
         block.context = context.copy()

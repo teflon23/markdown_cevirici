@@ -11,7 +11,7 @@ import unittest
 
 from pdf_to_markdown import (Block, Config, Word, assemble_blocks, emitted_text,
                              escape_text, extract_tables, heading_level, lines_of, release,
-                             separate_noise, sha256, validate_record, verify)
+                             separate_noise, sha256, text_blocks, validate_record, verify)
 
 
 def word(i: int, text: str, x: float = 10, y: float = 20) -> Word:
@@ -166,6 +166,79 @@ class PipelineTests(unittest.TestCase):
             path.write_text(json.dumps(review))
             self.assertEqual(release(root, path), 0)
             self.assertEqual((root / "ready.md").read_bytes(), (root / "candidate.md").read_bytes())
+
+
+class TurkishLegislationTests(unittest.TestCase):
+    """Türkçe mevzuat işaretleri; örnekler 6331 sayılı Kanunun resmi PDF'inden."""
+
+    @staticmethod
+    def line(first_id: int, value: str, y: float) -> list[Word]:
+        return [word(first_id + i, text, x=20 + i * 40, y=y)
+                for i, text in enumerate(value.split())]
+
+    def test_structure_levels(self) -> None:
+        cases = {
+            "BİRİNCİ BÖLÜM": 1,
+            "YİRMİ BİRİNCİ BÖLÜM": 1,
+            "MADDE 4 – (1) İşveren, çalışanların": 2,
+            "MADDE 24/A- (Ek: 25/1/2024-7495/9 md.)": 2,
+            "GEÇİCİ MADDE 10 – (Ek: 28/11/2017-7061/104 md.)": 2,
+            "EK MADDE 1 – (Ek: 2/7/2018-KHK-703/210 md.)": 2,
+            "(2) İşyeri dışındaki uzman": 3,
+            "ç) Çalışana görev verirken,": 4,
+            "ğ) Çalışanlara uygun talimatlar vermek.": 4,
+            "1) İşe girişlerinde.": 4,
+        }
+        for value, level in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(heading_level(value, {}), level)
+        self.assertEqual(heading_level("1) İşe girişlerinde.", {"4": "b)"}), 5)
+
+    def test_inline_references_are_not_headings(self) -> None:
+        for value in ["12 nci maddede belirtilen ciddi ve yakın tehlike",
+                      "Bu Kanunun 25 inci maddesine göre",
+                      "Madde 5 – küçük harfli yazım tanınmaz",
+                      "İkinci Bölüm", "BÖLÜM", "ÜÇÜNCÜ BÖLÜMDE"]:
+            with self.subTest(value=value):
+                self.assertIsNone(heading_level(value, {}))
+
+    def test_article_body_keeps_source_text_and_context(self) -> None:
+        context: dict[str, str] = {}
+        values = ["BİRİNCİ BÖLÜM", "MADDE 3 – (1) Bu Kanunun uygulanmasında;",
+                  "a) Bakanlık: Çalışma ve Sosyal Güvenlik Bakanlığını,",
+                  "GEÇİCİ MADDE 2 – (1) 4857 sayılı Kanunun"]
+        blocks = [Block("text", self.line(i * 100, v, i * 20), "", (0, i*20, 100, i*20+10))
+                  for i, v in enumerate(values)]
+        assemble_blocks(blocks, context, [])
+        self.assertEqual([b.metadata["level"] for b in blocks], [1, 2, 4, 2])
+        self.assertEqual(blocks[1].markdown, "## MADDE 3 –\n\n(1) Bu Kanunun uygulanmasında;")
+        self.assertEqual(blocks[1].context, {"1": "BİRİNCİ BÖLÜM", "2": "MADDE 3", "3": "(1)"})
+        self.assertEqual(blocks[2].context,
+                         {"1": "BİRİNCİ BÖLÜM", "2": "MADDE 3", "3": "(1)", "4": "a)"})
+        self.assertEqual(blocks[3].context, {"1": "BİRİNCİ BÖLÜM", "2": "GEÇİCİ MADDE 2", "3": "(1)"})
+        for block, value in zip(blocks, values):
+            self.assertEqual(emitted_text(asdict(block)), value)
+
+    def test_wrapped_article_line_is_not_split(self) -> None:
+        words = (self.line(0, "BİRİNCİ BÖLÜM", 0)
+                 + self.line(10, "Amaç, Kapsam ve Tanımlar", 14)
+                 + self.line(20, "MADDE 1 – (1) Bu Kanunun amacı;", 28)
+                 + self.line(40, "işyerlerinde iş sağlığı ve güvenliğinin", 42))
+        texts = [" ".join(w["text"] for w in b.words)
+                 for b in text_blocks(words, Config(), [])]
+        self.assertEqual(texts, ["BİRİNCİ BÖLÜM", "Amaç, Kapsam ve Tanımlar",
+                                 "MADDE 1 – (1) Bu Kanunun amacı; "
+                                 "işyerlerinde iş sağlığı ve güvenliğinin"])
+
+    def test_digit_one_after_item_k_is_flagged_not_corrected(self) -> None:
+        issues: list[str] = []
+        values = ["k) Kurul: İş sağlığı ve güvenliği kurulunu,",
+                  "1) Meslek hastalığı: Mesleki risklere"]
+        blocks = [Block("text", self.line(i * 100, v, i * 20), "", (0, i*20, 100, i*20+10))
+                  for i, v in enumerate(values)]
+        assemble_blocks(blocks, {}, issues)
+        self.assertIn("ambiguous_digit_one_or_letter_l_marker", issues)
+        self.assertEqual(emitted_text(asdict(blocks[1])), values[1])
 
 
 if __name__ == "__main__":
