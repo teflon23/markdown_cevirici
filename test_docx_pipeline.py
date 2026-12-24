@@ -326,6 +326,88 @@ class DocxTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'legal heading missing'):
             verify(self.out)
 
+    # --- Türkçe mevzuat bağlamı (PDF hattıyla aynı kurallar) ---
+
+    BOLD = '<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">{}</w:t></w:r>'
+
+    def bold(self, value: str) -> str:
+        return '<w:p>'+self.BOLD.format(value)+'</w:p>'
+
+    def legal(self) -> list[dict]:
+        return [item for r in self.records() for item in r['metadata'].get('legal',[])]
+
+    def test_legal_context_reaches_every_paragraph(self) -> None:
+        md,_,_ = self.run_doc(''.join([
+            paragraph('ÜÇÜNCÜ BÖLÜM'),paragraph('Risk Değerlendirmesi Aşamaları'),self.bold('Dokümantasyon'),
+            paragraph('MADDE 24/A – (1) İşveren;'),paragraph(''),paragraph('a) Kayıt tutar,'),
+            paragraph('1) Yazılı,'),paragraph('sağlar.'),self.bold('Geçiş hükmü'),
+            paragraph('GEÇİCİ MADDE 1 – (1) Uygulanır.')]))
+        items = self.legal()
+        self.assertEqual([i['kind'] for i in items],['heading','section_title','article_title','heading',
+                         'heading','heading','text','article_title','heading'])
+        self.assertEqual([list(i['context'].values())[1:] for i in items],
+                         [[],[],['MADDE 24/A'],['MADDE 24/A','(1)'],['MADDE 24/A','(1)','a)'],
+                          ['MADDE 24/A','(1)','a)','1)'],['MADDE 24/A','(1)','a)','1)'],
+                          ['GEÇİCİ MADDE 1'],['GEÇİCİ MADDE 1','(1)']])
+        self.assertEqual([i.get('title') for i in items if i['kind']=='heading'],
+                         ['Risk Değerlendirmesi Aşamaları','Dokümantasyon',None,None,'Geçiş hükmü'])
+        self.assertIn('## MADDE 24/A\n',md)
+        self.assertIn('## GEÇİCİ MADDE 1\n',md)
+
+    def test_annex_leaves_the_execution_article(self) -> None:
+        self.run_doc(''.join([
+            paragraph('MADDE 17 – (1) Bu Yönetmelik hükümlerini Bakan yürütür.'),paragraph('EK - I'),
+            paragraph('ASGARİ GEREKLER'),paragraph('2. Genel gerekler'),paragraph('2.1.1. Kumanda cihazları')]))
+        self.assertEqual([list(i['context'].values()) for i in self.legal()],
+                         [['MADDE 17','(1)'],['EK-I'],['EK-I'],['EK-I','2.'],['EK-I','2.','2.1.1.']])
+
+    def test_automatic_numbers_count_as_markers(self) -> None:
+        props,extras = self.numbered_fixture()
+        self.run_doc(paragraph('EK-1')+paragraph('Genel hususlar',props),extras)
+        self.assertEqual(self.legal()[1]['context'],{'1':'EK-1','2':'1.'})
+
+    def test_colon_after_article_number(self) -> None:
+        md,_,_ = self.run_doc(paragraph('MADDE 5: Çalışanlar baret takar.'))
+        self.assertEqual(self.legal()[0]['context'],{'2':'MADDE 5'})
+        self.assertIn('## MADDE 5\n\nMADDE 5: Çalışanlar',md)
+
+    def test_table_gets_caption_header_and_context(self) -> None:
+        def row(*cells: str) -> str:
+            return '<w:tr>'+''.join('<w:tc>'+c+'</w:tc>' for c in cells)+'</w:tr>'
+        table = '<w:tbl>'+row(self.bold('EKİPMAN'),self.bold('SÜRE'))+row(paragraph('Forklift'),paragraph('1 Yıl'))+'</w:tbl>'
+        self.run_doc(paragraph('EK-III')+paragraph('Tablo-2: Kaldırma ekipmanları')+table)
+        self.assertEqual(self.legal()[-1],{'kind':'table','caption':'Tablo-2: Kaldırma ekipmanları',
+                                           'header':['EKİPMAN','SÜRE'],'context':{'1':'EK-III'}})
+
+    def test_deleted_and_hidden_text_do_not_open_articles(self) -> None:
+        self.run_doc(paragraph('MADDE 1 – (1) Yürürlükteki metin')+
+                     '<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>MADDE 2 – (1) Gizli</w:t></w:r></w:p>'+
+                     paragraph('Devam eden cümle.'))
+        self.assertEqual([i['context']['2'] for i in self.legal()],['MADDE 1','MADDE 1'])
+
+    def test_context_tampering_fails(self) -> None:
+        self.run_doc(paragraph('MADDE 1 – (1) İçerik'))
+        records = self.records()
+        records[0]['metadata']['legal'][0]['context']['2'] = 'MADDE 2'
+        self.replace_evidence(records)
+        with self.assertRaisesRegex(ValueError,'Legal context mismatch'):
+            verify(self.out)
+
+    def test_sensitivity_label_in_footer_does_not_block(self) -> None:
+        box = '<w:p><w:r><w:pict><w:txbxContent>'+paragraph('Sınıflandırma: Genel')+'</w:txbxContent></w:pict></w:r></w:p>'
+        footer = {'word/footer1.xml':f'<w:ftr xmlns:w="{W[1:-1]}">{box}</w:ftr>'}
+        md,sup,report = self.run_doc(paragraph('Gövde'),footer)
+        self.assertEqual(report['status'],'review_required')
+        self.assertIn('unsupported_embedded_content_in_header_or_footer',report['issues'])
+        self.assertNotIn('Sınıflandırma',md)
+        self.assertIn('Sınıflandırma: Genel',sup)
+
+    def test_text_box_in_body_still_blocks(self) -> None:
+        box = '<w:p><w:r><w:pict><w:txbxContent>'+paragraph('Önemli uyarı')+'</w:txbxContent></w:pict></w:r></w:p>'
+        _,_,report = self.run_doc(paragraph('Gövde')+box)
+        self.assertEqual(report['status'],'blocked')
+
+
 
 if __name__ == '__main__':
     unittest.main()

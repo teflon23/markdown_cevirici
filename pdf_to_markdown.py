@@ -515,7 +515,7 @@ def label_titles(blocks: list[Block], styles: dict[int, Style], issues: list[str
             block.metadata["caption"] = text_of(before.words)
         section = text_of(before.words) if before else ""
         # The line after BÖLÜM or EK is its name even when it is not printed in bold.
-        if names_section(section) and is_name(block):
+        if names_section(section) and is_name(block) and not TR_TABLE.fullmatch(text_of(block.words)):
             block.kind = "section_title"
             block.metadata["section"] = section
             if index and before:

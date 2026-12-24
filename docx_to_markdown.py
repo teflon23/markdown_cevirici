@@ -24,6 +24,9 @@ from urllib.parse import quote, urlsplit
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
+from legal_structure import (TR_ARTICLE, TR_TABLE, close_article, is_name_text, names_section,
+                             open_marker, title_label)
+
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
@@ -34,6 +37,11 @@ BLOCKING_ISSUES = {'unresolved_numbering', 'unsupported_number_format',
                    'broken_note_reference', 'unsupported_embedded_content',
                    'textbox_or_equation_requires_review', 'wrapped_table_fallback',
                    'nested_table_flattened_requires_review', 'no_recognized_text_requires_review'}
+# Running headers and footers never reach candidate.md. Their text is kept in the supplement,
+# so a text box there (Word's own sensitivity label, a logo) must not block the document.
+RUNNING_PART = re.compile(r'word/(?:header|footer)\d*\.xml')
+# "Tanımlar MADDE 4- (1) ...": caption and article exported as one paragraph.
+CAPTIONED_ARTICLE = re.compile(r'([A-Za-zÇĞİÖŞÜçğıöşü ]{1,80}?)\s+((?:(?:GEÇİCİ|EK)\s+)?MADDE\s+\d+(?:/[A-ZÇĞİÖŞÜ])?\s*[-–—]\s*\(1\).*)')
 
 
 def note_info(ancestors: list[tuple[str, dict[str, str]]]) -> dict[str, str] | None:
@@ -56,23 +64,103 @@ def story_target(part: str, ancestors: list[tuple[str, dict[str, str]]]) -> str:
     return target
 
 
+def legal_text(text: str) -> str:
+    """Collapse whitespace; accept "MADDE 5:" as the dashed form the shared rules know."""
+    return re.sub(r'^((?:(?:GEÇİCİ|EK) )?MADDE \d+(?:/[A-ZÇĞİÖŞÜ])?) ?:', r'\1 –', ' '.join(text.split()))
+
+
+def split_caption(text: str) -> tuple[str,str]:
+    """('Tanımlar', 'MADDE 4- (1) ...'), or ('', text) when no caption is glued on."""
+    match = None if TR_ARTICLE.match(text) else CAPTIONED_ARTICLE.fullmatch(text)
+    return (match[1],match[2]) if match else ('',text)
+
+
 def legal_heading(text: str) -> tuple[int,str] | None:
-    """Anchored legal structure; generated headings do not replace source text."""
-    clean = ' '.join(text.split())
-    if re.fullmatch(r'[A-ZÇĞİÖŞÜ0-9 ]+ BÖLÜM',clean):
+    """Units that get a generated Markdown heading; the source text is not replaced."""
+    clean = legal_text(text)
+    if names_section(clean) or re.fullmatch(r'(?:CHAPTER|ANNEX|PART|TITLE)\s+[IVXLCDM\d]+',clean,re.I):
         return 1,clean
-    if re.fullmatch(r'(?:CHAPTER|ANNEX|PART|TITLE)\s+[IVXLCDM\d]+',clean,re.I):
-        return 1,clean
-    article = re.match(r'((?:(?:GEÇİCİ|EK)\s+)?MADDE\s+\d+[A-Z]?)\s*[-–—:]',clean)
+    article = TR_ARTICLE.match(split_caption(clean)[1])
     if article:
         return 2,article[1]
-    # Some exported documents put the short caption and article in one paragraph.
-    captioned = re.match(r'^[A-Za-zÇĞİÖŞÜçğıöşü ]{1,80}?\s+((?:(?:GEÇİCİ|EK)\s+)?MADDE\s+\d+[A-Z]?)\s*[-–—:]\s*\(1\)',clean)
-    if captioned:
-        return 2,captioned[1]
     if re.fullmatch(r'Article\s+\d+(?:\.\d+)*',clean,re.I):
         return 2,clean
     return None
+
+
+@dataclass(frozen=True)
+class Unit:
+    """One body paragraph or grid table as the legal rules see it."""
+    text: str
+    bold: bool = False
+    is_table: bool = False
+    header: tuple[str, ...] = ()
+
+
+def legal_unit(unit: Unit, before: Unit | None, caption: str | None, after: Unit | None,
+               context: dict[str, str]) -> dict[str, Any]:
+    """Same kinds, levels and context as the PDF pipeline; `caption` is a pending title."""
+    result: dict[str, Any] = {'kind':'text'}
+    if unit.is_table:
+        result = {'kind':'table', **({'caption':caption} if caption else {}),
+                  **({'header':list(unit.header)} if unit.header else {})}
+    elif (before and names_section(before.text) and is_name_text(unit.text)
+          and not TR_TABLE.fullmatch(unit.text)):
+        result = {'kind':'section_title','section':before.text}
+    elif is_name_text(unit.text) and (TR_TABLE.fullmatch(unit.text) or
+                                      (unit.bold and after and after.is_table)):
+        result = {'kind':'table_title'}
+    elif is_name_text(unit.text) and unit.bold and after and (article:=TR_ARTICLE.match(after.text)):
+        return {'kind':'article_title','article':article[1],
+                'context':{k:v for k,v in context.items() if k=='1'} | {'2':article[1]}}
+    else:
+        glued,text = split_caption(unit.text)
+        marker = open_marker(text,context)
+        if marker:
+            result = {'kind':'heading','level':marker.level}
+            if marker.issues:
+                result['issues'] = marker.issues
+            title = (glued if glued else
+                     caption if caption and TR_ARTICLE.match(text) else
+                     after.text if after and names_section(text) and is_name_text(after.text) else None)
+            if title:
+                result['title'] = title_label(title)
+            result['context'] = dict(context)
+            close_article(text,context)
+            return result
+    result['context'] = dict(context)
+    return result
+
+
+def with_legal(blocks_: Iterator[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Attach legal structure to source blocks, reading ahead to the next non-empty unit only."""
+    context: dict[str, str] = {}
+    before: Unit | None = None
+    caption: str | None = None
+    waiting: list[tuple[dict[str, Any], Unit]] = []
+
+    def settle(after: Unit | None) -> None:
+        nonlocal before, caption
+        for owner, unit in waiting:
+            legal = legal_unit(unit,before,caption,after,context)
+            owner['legal'].append(legal)
+            caption = unit.text if legal['kind'] in {'article_title','table_title'} else None
+            before = unit
+        waiting.clear()
+
+    held: list[dict[str, Any]] = []
+    for block in blocks_:
+        if waiting and block['part'] != waiting[0][0]['part']:
+            settle(None)
+        block['legal'] = []
+        held.append(block)
+        for unit in block.pop('units'):
+            settle(unit)
+            waiting.append((block,unit))
+        while held and not any(owner is held[0] for owner, _ in waiting):
+            yield held.pop(0)
+    settle(None)
+    yield from held
 
 
 def prose_row(row: ET.Element, columns: int) -> bool:
@@ -258,6 +346,17 @@ class Structure:
                 props.append(pr)
             style = val(element, W+'basedOn')
         return props
+
+    def style_bold(self, p: ET.Element) -> bool:
+        style = val(p, f'{W}pPr/{W}pStyle', self.default)
+        visited: set[str] = set()
+        while style and style not in visited and style in self.styles:
+            visited.add(style)
+            bold = self.styles[style].find(f'{W}rPr/{W}b')
+            if bold is not None:
+                return enabled(bold)
+            style = val(self.styles[style], W+'basedOn')
+        return False
 
     def heading(self, p: ET.Element) -> int | None:
         for prop in self.properties(p):
@@ -625,7 +724,43 @@ def account(db: sqlite3.Connection, record: dict[str, Any]) -> None:
         db.execute('UPDATE atoms SET used=1 WHERE id=?', (f['id'],))
 
 
+def current_text(node: ET.Element) -> str:
+    """Body text without deleted, moved-from, hidden or text-box content."""
+    if node.tag in {W+'del',W+'moveFrom',W+'txbxContent'} or node.tag.endswith('}AlternateContent'):
+        return ''
+    if node.tag == W+'r' and any(enabled(node.find(f'{W}rPr/{W}{name}')) for name in ('vanish','webHidden')):
+        return ''
+    if node.tag == W+'t':
+        return node.text or ''
+    if node.tag in {W+'tab',W+'br',W+'cr'}:
+        return ' '
+    return ''.join(current_text(child) for child in node)
+
+
+def is_bold(paragraph: ET.Element, resolver: Structure) -> bool:
+    """Every lettered run is bold, directly or through the paragraph style."""
+    inherited = resolver.style_bold(paragraph)
+    runs = [r for r in paragraph.iter(W+'r') if re.search(r'[^\W\d_]',current_text(r))]
+    return bool(runs) and all(enabled(b) if (b:=r.find(f'{W}rPr/{W}b')) is not None else inherited for r in runs)
+
+
+def table_header(rows: list[ET.Element], resolver: Structure) -> tuple[str, ...]:
+    """Word's repeat-header flag, or a bold first row above a row that is not bold."""
+    def bold(row: ET.Element) -> bool:
+        cells = [[p for p in tc.iter(W+'p') if current_text(p).strip()] for tc in row.findall(W+'tc')]
+        return len(cells) >= 2 and all(cell and is_bold(cell[0],resolver) for cell in cells)
+    flagged = enabled(rows[0].find(f'{W}trPr/{W}tblHeader'))
+    if flagged or (len(rows) > 1 and bold(rows[0]) and not bold(rows[1])):
+        return tuple(' '.join(' '.join(current_text(p) for p in tc.iter(W+'p')).split()) for tc in rows[0].findall(W+'tc'))
+    return ()
+
+
 def structural_expectations(z: ZipFile) -> Iterator[dict[str, Any]]:
+    """Independent source facts, with the legal structure of the body attached."""
+    return with_legal(source_expectations(z))
+
+
+def source_expectations(z: ZipFile) -> Iterator[dict[str, Any]]:
     """Independent traversal: derive paragraph/list/note/grid facts from XML.
 
     Number-format resolution is shared and separately regression-tested. This
@@ -646,9 +781,13 @@ def structural_expectations(z: ZipFile) -> Iterator[dict[str, Any]]:
                     parent = parents.get(id(parent))
                 return ancestors+list(reversed(chain))
             paragraphs = []
+            units: dict[int, Unit] = {}
             for p in root.iter(W+'p'):
                 target = story_target(part,lineage(p))
                 label = resolver.marker(p,part+':'+target,set())
+                text = legal_text((label[0]+' ' if label else '')+current_text(p))
+                if current_text(p).strip() and part=='word/document.xml' and target=='candidate':
+                    units[id(p)] = Unit(text,is_bold(p,resolver))
                 paragraphs.append({'heading':resolver.heading(p),'label':label[0] if label else None,
                                    'level':label[1] if label else None,'target':target})
             destinations = {}
@@ -689,11 +828,15 @@ def structural_expectations(z: ZipFile) -> Iterator[dict[str, Any]]:
                     table = {'columns':max(widths),'rows':len(rows),'cells':cells,'generated_header':True}
                     unwrapped = [i for i,row in enumerate(rows) if prose_row(row,table['columns'])]
                     heading_paragraphs.extend(p for i in unwrapped for tc in rows[i].findall(W+'tc') for p in tc.findall(W+'p'))
+            body_units = [units[id(p)] for p in heading_paragraphs if id(p) in units]
+            if table and units and len(unwrapped) < table['rows']:
+                body_units.append(Unit('',is_table=True,header=table_header(rows,resolver)))
             legal = [{'level':h[0],'title':h[1]} for p in heading_paragraphs
                      if (h:=legal_heading(''.join(n.text or '' for n in p.iter(W+'t'))))]
             yield {'part':part,'paragraphs':paragraphs,'references':references,'table':table,
                    'note':note_info(ancestors),'target':story_target(part,ancestors),
-                   'destinations':destinations,'legal_headings':legal,'unwrapped_rows':unwrapped}
+                   'destinations':destinations,'legal_headings':legal,'unwrapped_rows':unwrapped,
+                   'units':body_units}
 
 
 def audit_structure(record: dict[str, Any], expected: dict[str, Any]) -> None:
@@ -708,6 +851,8 @@ def audit_structure(record: dict[str, Any], expected: dict[str, Any]) -> None:
             raise ValueError('Source text destination mismatch')
     if meta.get('unwrapped_rows',[]) != expected['unwrapped_rows']:
         raise ValueError('Layout table row classification mismatch')
+    if meta.get('legal',[]) != expected['legal']:
+        raise ValueError('Legal context mismatch')
     if meta.get('legal_headings',[]) != expected['legal_headings']:
         raise ValueError('Legal heading structure mismatch')
     heading_fragments = [f for f in record['fragments'] if f.get('semantic')=='legal_heading']
@@ -847,7 +992,12 @@ def convert(source: Path, output: Path, limits: Limits = Limits()) -> int:
                     context['list'] = {k:v for k,v in context['list'].items() if int(k)<level}
                     context['list'][str(level)] = marker['label']
                 record['metadata']['context'] = {'headings':dict(context['headings']), 'list':dict(context['list'])}
-                audit_structure(record,next(expected_blocks))
+                expected = next(expected_blocks)
+                if expected['legal']:
+                    record['metadata']['legal'] = expected['legal']
+                    record['issues'] = sorted({*record['issues'],*(i for item in expected['legal']
+                                                                   for i in item.get('issues',[]))})
+                audit_structure(record,expected)
                 block_count += 1
                 record['block'] = block_count
                 if any(f['target'] == 'supplementary' and 'id' in f for f in record['fragments']):
@@ -861,7 +1011,8 @@ def convert(source: Path, output: Path, limits: Limits = Limits()) -> int:
                     text_counts[target] += sum(len(f['text']) for f in record['fragments']
                                                if f['target'] == target and 'id' in f)
                 evidence.write(json.dumps(record, ensure_ascii=False)+'\n')
-                issue_counts.update(record['issues'])
+                issue_counts.update(issue+'_in_header_or_footer' if issue in BLOCKING_ISSUES and
+                                    RUNNING_PART.fullmatch(part) else issue for issue in record['issues'])
                 if block_count % 200 == 0:
                     LOG.info('Processed %d logical blocks', block_count)
             db.commit()
