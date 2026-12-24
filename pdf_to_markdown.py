@@ -26,6 +26,10 @@ import pdfplumber
 from pypdf import PdfReader
 
 LOG = logging.getLogger("pdf_ingest")
+BOLD_FONT = re.compile(r"bold|black|heavy", re.IGNORECASE)
+# Printed page numbers: 25, and Turkish consolidated-law forms 11652-1, 11667/11682-1.
+PAGE_NUMBER = re.compile(r"\d{1,5}(?:[-/]\d{1,5})*")
+TOP_PAGE_NUMBER = "top:<page-number>"
 BBox = tuple[float, float, float, float]
 
 
@@ -47,6 +51,20 @@ class Config:
     line_tolerance: float = 3.0
     render_dpi: int = 110
     table_settings: dict[str, Any] = field(default_factory=dict)
+
+
+class Style(TypedDict):
+    """Typography of one word; used to classify lines, never to change text."""
+    size: float
+    bold: bool
+
+
+@dataclass(frozen=True)
+class Layout:
+    """Document-wide layout habits learned in the first pass."""
+    noise: set[str] = field(default_factory=set)
+    body_size: float = 0.0
+    first_line_indent: bool = False
 
 
 @dataclass
@@ -134,13 +152,24 @@ def text_of(words: Iterable[Word]) -> str:
     return " ".join(w["text"] for w in words)
 
 
-def get_words(page: Any) -> list[Word]:
+def read_words(page: Any) -> tuple[list[Word], dict[int, Style]]:
     """Keep ligatures and duplicate glyphs; audit instead of deduplicating."""
-    extracted = page.extract_words(x_tolerance=2, y_tolerance=3,
-                                   keep_blank_chars=False, expand_ligatures=False)
-    return [Word(id=i, text=w["text"], x0=float(w["x0"]), x1=float(w["x1"]),
-                 top=float(w["top"]), bottom=float(w["bottom"]))
-            for i, w in enumerate(extracted)]
+    extracted = page.extract_words(x_tolerance=2, y_tolerance=3, keep_blank_chars=False,
+                                   expand_ligatures=False, return_chars=True)
+    words: list[Word] = []
+    styles: dict[int, Style] = {}
+    for i, w in enumerate(extracted):
+        words.append(Word(id=i, text=w["text"], x0=float(w["x0"]), x1=float(w["x1"]),
+                          top=float(w["top"]), bottom=float(w["bottom"])))
+        chars = w["chars"]
+        bold = sum(bool(BOLD_FONT.search(str(c.get("fontname", "")))) for c in chars)
+        styles[i] = Style(size=round(statistics.median(float(c["size"]) for c in chars), 1),
+                          bold=bold * 2 > len(chars))
+    return words, styles
+
+
+def get_words(page: Any) -> list[Word]:
+    return read_words(page)[0]
 
 
 def margin_key(line: list[Word], height: float, config: Config) -> str | None:
@@ -151,16 +180,49 @@ def margin_key(line: list[Word], height: float, config: Config) -> str | None:
     return band + ":" + canonical(text_of(line)) if band else None
 
 
-def discover_noise(pdf: Any, config: Config) -> set[str]:
-    """First pass, storing only repeated-margin signatures, never page text."""
+def is_top_page_number(line: list[Word], height: float, width: float, config: Config) -> bool:
+    """Shape and position only; callers also require repetition across pages."""
+    x0, _, x1, bottom = bounds(line)
+    return (bottom < height * config.margin_fraction and width * 0.35 < (x0+x1)/2 < width * 0.65
+            and PAGE_NUMBER.fullmatch(text_of(line)) is not None)
+
+
+def left_margin(lines: list[list[Word]]) -> float | None:
+    """Leftmost position shared by at least two lines."""
+    counts = Counter(round(bounds(line)[0]) for line in lines)
+    shared = [x for x, count in counts.items() if count >= 2]
+    return float(min(shared)) if shared else None
+
+
+def is_indented(line: list[Word], left: float) -> bool:
+    x0, top, _, bottom = bounds(line)
+    return x0 - left > (bottom - top) * 0.8
+
+
+def discover_layout(pdf: Any, config: Config) -> Layout:
+    """First pass: repeated-margin signatures, body size, and paragraph indentation."""
     counts: Counter[str] = Counter()
+    sizes: Counter[float] = Counter()
+    indented = markers = 0
     for page in pdf.pages:
-        keys = {key for line in lines_of(get_words(page), config.line_tolerance)
-                if (key := margin_key(line, page.height, config))}
+        words, styles = read_words(page)
+        lines = lines_of(words, config.line_tolerance)
+        keys = {key for line in lines if (key := margin_key(line, page.height, config))}
+        if lines and is_top_page_number(lines[0], page.height, page.width, config):
+            keys.add(TOP_PAGE_NUMBER)
         counts.update(keys)
+        sizes.update(style["size"] for style in styles.values())
+        left = left_margin(lines)
+        for line in lines:
+            # Articles and numbered paragraphs show whether paragraphs open with an indent.
+            if left is not None and (heading_level(text_of(line), {}) or 0) in (2, 3):
+                markers += 1
+                indented += is_indented(line, left)
         page.close()
     threshold = max(3, math.ceil(len(pdf.pages) * config.repetition_fraction))
-    return {key for key, count in counts.items() if count >= threshold}
+    return Layout(noise={key for key, count in counts.items() if count >= threshold},
+                  body_size=sizes.most_common(1)[0][0] if sizes else 0.0,
+                  first_line_indent=markers >= 5 and indented >= markers * 0.8)
 
 
 def separate_noise(words: list[Word], height: float, repeated: set[str],
@@ -175,12 +237,52 @@ def separate_noise(words: list[Word], height: float, repeated: set[str],
                        line is physical_lines[-1] and
                        (width is None or width * 0.35 < (bounds(line)[0]+bounds(line)[2])/2 < width * 0.65) and
                        re.fullmatch(r"\d{1,5}", text_of(line)) is not None)
-        if key in repeated or page_number:
+        top_number = (TOP_PAGE_NUMBER in repeated and width is not None and
+                      line is physical_lines[0] and is_top_page_number(line, height, width, config))
+        if key in repeated or page_number or top_number:
             removed.append({"reason": "bottom_page_number" if page_number else
-                            "repeated_margin", "words": line})
+                            "top_page_number" if top_number else "repeated_margin", "words": line})
         else:
             kept.extend(line)
     return kept, removed
+
+
+def separate_footnotes(words: list[Word], styles: dict[int, Style], rules: list[float], layout: Layout,
+                       config: Config) -> tuple[list[Word], list[Block], list[Word]]:
+    """Split page-end notes from the body; returns body, note blocks, separator words.
+
+    Both signals are required: a separator (drawn rule or a line of dashes) and
+    only smaller-than-body type below it, opening with a note number.
+    """
+    lines = lines_of(words, config.line_tolerance)
+    for index, line in enumerate(lines):
+        typed_rule = re.fullmatch(r"[-–—_\s]{5,}", text_of(line)) is not None
+        previous_bottom = bounds(lines[index-1])[3] if index else 0.0
+        drawn_rule = any(previous_bottom - 2 <= y <= bounds(line)[1] + 2 for y in rules)
+        notes = lines[index+1:] if typed_rule else lines[index:]
+        if not (typed_rule or drawn_rule) or not notes:
+            continue
+        if any(statistics.median(styles[w["id"]]["size"] for w in note) > layout.body_size - 0.5
+               for note in notes):
+            continue
+        blocks: list[Block] = []
+        number = 0
+        for note in notes:
+            marker = re.match(r"\(?(\d{1,3})\)?\s+\S", text_of(note))
+            # Notes count upwards, so a wrapped "(1) numaralı ..." line stays in its note.
+            if marker and (not blocks or int(marker.group(1)) == number + 1):
+                number = int(marker.group(1))
+                blocks.append(Block("footnote", list(note), "", bounds(note), metadata={"number": number}))
+            elif blocks:
+                blocks[-1].words.extend(note)
+            else:
+                break
+        if blocks:
+            for block in blocks:
+                block.bbox = bounds(block.words)
+            body = [w for body_line in lines[:index] for w in body_line]
+            return body, blocks, list(line) if typed_rule else []
+    return words, [], []
 
 
 def extract_tables(page: Any, words: list[Word], config: Config,
@@ -294,14 +396,19 @@ def heading_level(text: str, context: dict[str, str]) -> int | None:
     return None
 
 
-def text_blocks(words: list[Word], config: Config, issues: list[str]) -> list[Block]:
+def text_blocks(words: list[Word], config: Config, issues: list[str],
+                left: float | None = None) -> list[Block]:
     """Join soft line wraps; preserve gaps, clauses, and suspicious flow.
 
     No dehyphenation: a line-final hyphen may be lexical or discretionary.
+    `left` is given only when the document indents the first line of paragraphs:
+    an indented line then opens a block, and a marker at the margin is wrapped
+    running text ("... (b), (c) ve / (d) bentlerinde"), not structure.
     """
     result: list[Block] = []
     current: list[Word] = []
     previous: list[Word] | None = None
+    previous_special = False
     for line in lines_of(words, config.line_tolerance):
         value = text_of(line)
         gap = bounds(line)[1] - bounds(previous)[3] if previous else 0
@@ -310,19 +417,62 @@ def text_blocks(words: list[Word], config: Config, issues: list[str]) -> list[Bl
                                    for a, b in zip(line, line[1:]))
         if large_horizontal_gap:
             issues.append("possible_columns_or_unruled_table")
-        special = heading_level(value, {}) is not None
-        previous_special = (previous is not None and heading_level(text_of(previous), {}) is not None
-                            and split_marker(text_of(previous)) is None)
-        if current and (gap > size * 0.65 or special or previous_special or large_horizontal_gap):
-            result.append(Block("text", current, "", bounds(current)))
+        level = heading_level(value, {})
+        special = level is not None
+        indented = left is not None and is_indented(line, left)
+        # Centered lines of one title share a block; an indented paragraph never joins them.
+        centered = indented and bounds(line)[0] - left > size * 4
+        opens = indented and not (centered and previous is not None and
+                                  bounds(previous)[0] - left > size * 4)
+        wrapped_marker = left is not None and not indented and level is not None and level >= 3
+        if wrapped_marker:
+            issues.append("marker_at_margin_kept_as_running_text")
+            special = False
+        if current and (gap > size * 0.65 or special or opens or previous_special or large_horizontal_gap):
+            result.append(Block("text", current, "", bounds(current), metadata=metadata))
             current = []
+        if not current:
+            metadata = {"running_text": True} if wrapped_marker else {}
         if previous and text_of(previous).endswith("-"):
             issues.append("line_final_hyphen_preserved")
         current.extend(line)
         previous = line
+        previous_special = special and split_marker(value) is None
     if current:
-        result.append(Block("text", current, "", bounds(current)))
+        result.append(Block("text", current, "", bounds(current), metadata=metadata))
     return result
+
+
+def is_title(block: Block, styles: dict[int, Style]) -> bool:
+    """A short all-bold line group that is neither a marker nor an amendment note."""
+    value = text_of(block.words)
+    lettered = [w for w in block.words if re.search(r"[^\W\d_]", w["text"])]
+    return (block.kind == "text" and bool(lettered) and len(block.words) <= 40
+            and heading_level(value, {}) is None and not value.startswith("(")
+            and not value.endswith((".", ";", ":"))
+            and all(styles[w["id"]]["bold"] for w in lettered))
+
+
+def label_titles(blocks: list[Block], styles: dict[int, Style], issues: list[str]) -> None:
+    """Attach titles forward: they precede the article (or follow the section) they name."""
+    for index, block in enumerate(blocks):
+        if not is_title(block, styles):
+            continue
+        before = text_of(blocks[index-1].words) if index else ""
+        following = blocks[index+1] if index + 1 < len(blocks) else None
+        article = TR_ARTICLE.match(text_of(following.words)) if following else None
+        if article:
+            block.kind = "article_title"
+            block.metadata["article"] = article.group(1)
+            # Drop trailing note references ("Konseyi10", "Yürürlük (1) (2)") from the label only.
+            assert following is not None
+            following.metadata["title"] = re.sub(r"(?:\s*\(\d+\)|(?<=[^\W\d_])\d{1,3})+$", "",
+                                                 text_of(block.words))
+        elif TR_SECTION.fullmatch(before):
+            block.kind = "section_title"
+            blocks[index-1].metadata["title"] = text_of(block.words)
+        elif following is None or following.kind == "footnote":
+            issues.append("title_at_page_end_requires_review")
 
 
 def assemble_blocks(blocks: list[Block], context: dict[str, str], issues: list[str]) -> None:
@@ -330,7 +480,7 @@ def assemble_blocks(blocks: list[Block], context: dict[str, str], issues: list[s
     for block in blocks:
         if block.kind == "text":
             value = text_of(block.words)
-            level = heading_level(value, context)
+            level = None if block.metadata.get("running_text") else heading_level(value, context)
             if level:
                 clause = split_marker(value)
                 title = clause[0] if clause else value
@@ -353,7 +503,16 @@ def assemble_blocks(blocks: list[Block], context: dict[str, str], issues: list[s
                         context["3"] = first_clause.group(0)
             else:
                 block.markdown = escape_text(value)
+        elif block.kind in ("article_title", "section_title"):
+            block.markdown = escape_text(text_of(block.words))
+        elif block.kind == "footnote":
+            # A note belongs to its reference, not to the article that ends the page.
+            block.markdown = "> " + escape_text(text_of(block.words))
+            block.context = {}
+            continue
         block.context = context.copy()
+        if block.kind == "article_title":
+            block.context = {k: v for k, v in context.items() if k == "1"} | {"2": block.metadata["article"]}
 
 
 def emitted_text(block: dict[str, Any]) -> str:
@@ -368,6 +527,8 @@ def emitted_text(block: dict[str, Any]) -> str:
         return canonical(" ".join(values))
     if block["kind"] == "heading":
         md = re.sub(r"^#{1,6} ", "", md)
+    if block["kind"] == "footnote":
+        md = md.removeprefix("> ")
     return canonical(unescape_text(md))
 
 
@@ -410,10 +571,10 @@ def convert(source: Path, output: Path, config: Config) -> int:
         if independent.is_encrypted:
             raise ValueError("Encrypted PDF: provide a locally decrypted copy.")
         LOG.info("Learning margin patterns across %d pages", len(pdf.pages))
-        noise = discover_noise(pdf, config)
+        layout = discover_layout(pdf, config)
         for number, page in enumerate(pdf.pages, 1):
             issues: list[str] = []
-            words = get_words(page)
+            words, styles = read_words(page)
             chars = [{key: char.get(key) for key in
                       ("text", "x0", "x1", "top", "bottom", "fontname", "size", "upright")}
                      for char in page.chars]
@@ -447,13 +608,19 @@ def convert(source: Path, output: Path, config: Config) -> int:
                            page.height * (1-config.margin_fraction)]
             if body_images or page.curves:
                 issues.append("graphics_or_diagram_semantics_require_review")
-            kept, excluded = separate_noise(words, page.height, noise, config, page.width)
+            kept, excluded = separate_noise(words, page.height, layout.noise, config, page.width)
             try:
                 tables, remaining = extract_tables(page, kept, config, issues)
             except Exception as error:
                 LOG.warning("Table extraction failed on page %d: %s", number, error)
                 issues.append("table_extraction_failed_fallback_to_text")
                 tables, remaining = [], kept
+            rules = [r["top"] for r in page.lines + page.rects
+                     if r["bottom"] - r["top"] < 2 and r["x1"] - r["x0"] > 40]
+            remaining, footnotes, separator = separate_footnotes(remaining, styles, rules, layout, config)
+            if separator:
+                excluded.append({"reason": "footnote_separator", "words": separator})
+            left = left_margin(lines_of(remaining, config.line_tolerance)) if layout.first_line_indent else None
             # Partition text at table boundaries so paragraphs cannot jump over a table.
             blocks: list[Block] = list(tables)
             cuts = sorted({b.bbox[1] for b in tables} | {b.bbox[3] for b in tables})
@@ -462,8 +629,10 @@ def convert(source: Path, output: Path, config: Config) -> int:
                 region = sum(word["top"] >= cut for cut in cuts)
                 partitions.setdefault(region, []).append(word)
             for group in partitions.values():
-                blocks.extend(text_blocks(group, config, issues))
+                blocks.extend(text_blocks(group, config, issues, left))
+            blocks.extend(footnotes)
             blocks.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+            label_titles(blocks, styles, issues)
             assemble_blocks(blocks, context, issues)
             if number > 1 and blocks and blocks[0].kind == "text":
                 issues.append("page_boundary_continuation_requires_review")

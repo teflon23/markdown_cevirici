@@ -9,9 +9,10 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from pdf_to_markdown import (Block, Config, Word, assemble_blocks, emitted_text,
-                             escape_text, extract_tables, heading_level, lines_of, release,
-                             separate_noise, sha256, text_blocks, validate_record, verify)
+from pdf_to_markdown import (TOP_PAGE_NUMBER, Block, Config, Layout, Style, Word, assemble_blocks,
+                             emitted_text, escape_text, extract_tables, heading_level, label_titles,
+                             lines_of, release, separate_footnotes, separate_noise, sha256,
+                             text_blocks, validate_record, verify)
 
 
 def word(i: int, text: str, x: float = 10, y: float = 20) -> Word:
@@ -239,6 +240,115 @@ class TurkishLegislationTests(unittest.TestCase):
         assemble_blocks(blocks, {}, issues)
         self.assertIn("ambiguous_digit_one_or_letter_l_marker", issues)
         self.assertEqual(emitted_text(asdict(blocks[1])), values[1])
+
+
+class TurkishLayoutTests(unittest.TestCase):
+    """Satır konumu ve yazı tipine dayanan kurallar; örnekler iki farklı 6331 PDF'inden."""
+
+    LEFT = 100.0
+    INDENT = 130.0
+
+    @staticmethod
+    def page(*lines: tuple[str, float, float, bool]) -> tuple[list[Word], dict[int, Style]]:
+        """Her satır: (metin, x0, punto, kalın)."""
+        words: list[Word] = []
+        styles: dict[int, Style] = {}
+        for row, (value, x0, size, bold) in enumerate(lines):
+            for column, text in enumerate(value.split()):
+                item = word(len(words), text, x=x0 + column * 12, y=100 + row * 13)
+                styles[item["id"]] = Style(size=size, bold=bold)
+                words.append(item)
+        return words, styles
+
+    def test_top_page_number_needs_repetition_and_position(self) -> None:
+        for value in ["11647", "11652-1", "11667/11682-1"]:
+            words = [word(0, value, x=290, y=70), word(1, "metin", x=100, y=300)]
+            kept, removed = separate_noise(words, 842, {TOP_PAGE_NUMBER}, Config(), 595)
+            self.assertEqual([w["text"] for w in kept], ["metin"])
+            self.assertEqual(removed[0]["reason"], "top_page_number")
+            self.assertEqual(len(separate_noise(words, 842, set(), Config(), 595)[0]), 2)
+        left = [word(0, "11647", x=100, y=70), word(1, "metin", x=100, y=300)]
+        self.assertEqual(len(separate_noise(left, 842, {TOP_PAGE_NUMBER}, Config(), 595)[0]), 2)
+
+    def test_typed_separator_footnotes_leave_article_context(self) -> None:
+        words, styles = self.page(
+            ("MADDE 7 – (1) Destek sağlanabilir:", self.INDENT, 9, False),
+            ("b) Giderler finanse edilir.", self.INDENT, 9, False),
+            ("––––––––––", self.LEFT, 8, False),
+            ("(1) 6745 sayılı Kanunun (a) bendinin", self.LEFT, 8, False),
+            ("(1) numaralı alt bendinde değiştirilmiştir.", self.LEFT + 14, 8, False),
+            ("(2) 7033 sayılı Kanunun 86 ncı maddesi", self.LEFT, 8, False))
+        body, notes, separator = separate_footnotes(words, styles, [], Layout(body_size=9), Config())
+        self.assertEqual([n.metadata["number"] for n in notes], [1, 2])
+        self.assertEqual([w["text"] for w in separator], ["––––––––––"])
+        context: dict[str, str] = {}
+        blocks = text_blocks(body, Config(), [], self.LEFT) + notes
+        assemble_blocks(blocks, context, [])
+        self.assertEqual(context, {"2": "MADDE 7", "3": "(1)", "4": "b)"})
+        self.assertEqual([b.context for b in notes], [{}, {}])
+        self.assertTrue(notes[0].markdown.startswith("> (1) 6745"))
+        record = {"words": words, "blocks": [asdict(b) for b in blocks],
+                  "excluded": [{"reason": "footnote_separator", "words": separator}]}
+        self.assertEqual(validate_record(record), [])
+
+    def test_drawn_rule_footnotes_require_smaller_type(self) -> None:
+        lines = [("b) Giderler finanse edilir.", self.INDENT, 12, False),
+                 ("3 6552 sayılı Kanunun", self.LEFT, 11, False),
+                 ("4 7538 sayılı Kanunun", self.LEFT, 11, False)]
+        words, styles = self.page(*lines)
+        layout = Layout(body_size=12)
+        body, notes, _ = separate_footnotes(words, styles, [111.5], layout, Config())
+        self.assertEqual([n.metadata["number"] for n in notes], [3, 4])
+        self.assertEqual(len(body), 4)
+        self.assertEqual(separate_footnotes(words, styles, [], layout, Config())[1], [])
+        same_size = {i: Style(size=12, bold=False) for i in styles}
+        self.assertEqual(separate_footnotes(words, same_size, [111.5], layout, Config())[1], [])
+
+    def test_marker_at_margin_is_running_text(self) -> None:
+        words, _ = self.page(
+            ("b) 6 ncı maddesinin (b), (c) ve", self.INDENT, 9, False),
+            ("(d) bentlerinde belirtilen yükümlülükleri", self.LEFT, 9, False),
+            ("c) 8 inci maddesinin", self.INDENT, 9, False))
+        issues: list[str] = []
+        blocks = text_blocks(words, Config(), issues, self.LEFT)
+        assemble_blocks(blocks, {}, issues)
+        self.assertEqual([b.context["4"] for b in blocks], ["b)", "c)"])
+        self.assertIn("(c) ve (d) bentlerinde", emitted_text(asdict(blocks[0])))
+        self.assertIn("marker_at_margin_kept_as_running_text", issues)
+        # Sayfa başında devam eden cümle: blok işaretle başlasa da başlık olmaz.
+        words, _ = self.page(("(1) numaralı alt bendinde", self.LEFT, 9, False))
+        blocks = text_blocks(words, Config(), [], self.LEFT)
+        context = {"2": "MADDE 38", "3": "(2)"}
+        assemble_blocks(blocks, context, [])
+        self.assertEqual((blocks[0].kind, context["3"]), ("text", "(2)"))
+
+    def test_titles_belong_to_the_article_they_name(self) -> None:
+        words, styles = self.page(
+            ("(4) Maliyeti çalışanlara yansıtamaz.", self.INDENT, 9, False),
+            ("BEŞİNCİ BÖLÜM", 240, 9, True),
+            ("Çeşitli ve Geçici Hükümler", 220, 9, True),
+            ("Ulusal İş Sağlığı Konseyi10", self.INDENT, 9, True),
+            ("MADDE 21 – (1) Ülke genelinde", self.INDENT, 9, False),
+            ("(2) Konsey kurulmuştur.", self.INDENT, 9, False),
+            ("Tahliye", self.INDENT, 9, True),
+            ("MADDE 22 – (1) İşveren;", self.INDENT, 9, False))
+        blocks = text_blocks(words, Config(), [], self.LEFT)
+        label_titles(blocks, styles, [])
+        assemble_blocks(blocks, {"1": "DÖRDÜNCÜ BÖLÜM", "2": "MADDE 20"}, [])
+        self.assertEqual([b.kind for b in blocks],
+                         ["heading", "heading", "section_title", "article_title", "heading",
+                          "heading", "article_title", "heading"])
+        self.assertEqual(blocks[1].metadata["title"], "Çeşitli ve Geçici Hükümler")
+        self.assertEqual(blocks[4].metadata["title"], "Ulusal İş Sağlığı Konseyi")
+        self.assertEqual(blocks[3].markdown, "Ulusal İş Sağlığı Konseyi10")
+        self.assertEqual(blocks[6].context, {"1": "BEŞİNCİ BÖLÜM", "2": "MADDE 22"})
+
+    def test_title_at_page_end_is_flagged(self) -> None:
+        words, styles = self.page(("(2) Konsey kurulmuştur.", self.INDENT, 9, False),
+                                  ("Tahliye", self.INDENT, 9, True))
+        issues: list[str] = []
+        label_titles(text_blocks(words, Config(), [], self.LEFT), styles, issues)
+        self.assertEqual(issues, ["title_at_page_end_requires_review"])
 
 
 if __name__ == "__main__":
