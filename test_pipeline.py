@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 
 from pdf_to_markdown import (TOP_PAGE_NUMBER, Block, Config, Layout, Style, Word, assemble_blocks,
-                             emitted_text, escape_text, extract_tables, heading_level, label_titles,
+                             emitted_text, escape_text, extract_tables, heading_level, label_titles, link_table, read_words,
                              lines_of, release, separate_footnotes, separate_noise, sha256,
                              text_blocks, validate_record, verify)
 
@@ -256,7 +256,7 @@ class TurkishLayoutTests(unittest.TestCase):
         for row, (value, x0, size, bold) in enumerate(lines):
             for column, text in enumerate(value.split()):
                 item = word(len(words), text, x=x0 + column * 12, y=100 + row * 13)
-                styles[item["id"]] = Style(size=size, bold=bold)
+                styles[item["id"]] = Style(size=size, bold=bold, italic=False)
                 words.append(item)
         return words, styles
 
@@ -301,7 +301,7 @@ class TurkishLayoutTests(unittest.TestCase):
         self.assertEqual([n.metadata["number"] for n in notes], [3, 4])
         self.assertEqual(len(body), 4)
         self.assertEqual(separate_footnotes(words, styles, [], layout, Config())[1], [])
-        same_size = {i: Style(size=12, bold=False) for i in styles}
+        same_size = {i: Style(size=12, bold=False, italic=False) for i in styles}
         self.assertEqual(separate_footnotes(words, same_size, [111.5], layout, Config())[1], [])
 
     def test_marker_at_margin_is_running_text(self) -> None:
@@ -349,6 +349,207 @@ class TurkishLayoutTests(unittest.TestCase):
         issues: list[str] = []
         label_titles(text_blocks(words, Config(), [], self.LEFT), styles, issues)
         self.assertEqual(issues, ["title_at_page_end_requires_review"])
+
+
+class TurkishAnnexTests(unittest.TestCase):
+    """Yönetmelik ekleri; örnekler İş Ekipmanları (18318) ve Risk Değerlendirmesi (16925) PDF'lerinden."""
+
+    LEFT = TurkishLayoutTests.LEFT
+    INDENT = TurkishLayoutTests.INDENT
+
+    def convert_lines(self, *lines: tuple[str, float, float, bool],
+                      context: dict[str, str]) -> list[Block]:
+        words, styles = TurkishLayoutTests.page(*lines)
+        blocks = text_blocks(words, Config(), [], self.LEFT)
+        label_titles(blocks, styles, [])
+        assemble_blocks(blocks, context, [])
+        for block in blocks:
+            self.assertEqual(emitted_text(asdict(block)), " ".join(w["text"] for w in block.words))
+        return blocks
+
+    def test_annex_replaces_article_context(self) -> None:
+        blocks = self.convert_lines(
+            ("EK - I", 280, 9, True),
+            ("ASGARİ GEREKLER", 270, 9, True),
+            ("1. Genel hususlar", self.INDENT, 9, True),
+            ("1.1. Bu ekte belirtilen hususlar uygulanır.", self.INDENT, 9, False),
+            ("2.2.4. 29/6/2016 tarihli Yönetmelik", self.INDENT, 9, False),
+            ("a) Sağlam yapıda olur,", self.INDENT, 9, False),
+            context={"1": "DÖRDÜNCÜ BÖLÜM", "2": "MADDE 17", "3": "(1)"})
+        self.assertEqual([list(b.context.values()) for b in blocks],
+                         [["EK-I"], ["EK-I"], ["EK-I", "1."], ["EK-I", "1.", "1.1."],
+                          ["EK-I", "1.", "2.2.4."], ["EK-I", "1.", "2.2.4.", "a)"]])
+        self.assertEqual(blocks[0].metadata["title"], "ASGARİ GEREKLER")
+        self.assertEqual(blocks[3].markdown, "### 1.1.\n\nBu ekte belirtilen hususlar uygulanır.")
+
+    def test_annex_heading_forms(self) -> None:
+        for value in ["EK - I", "EK-III (Değişik:RG-23/12/2025-33116)", "Ek-1", "EK 2"]:
+            with self.subTest(value=value):
+                self.assertEqual(heading_level(value, {}), 1)
+        for value in ["EK-II’de belirtilen hususlara", "EK-III’ün 1.1 inci maddesi", "EK VE DEĞİŞİKLİK"]:
+            with self.subTest(value=value):
+                self.assertIsNone(heading_level(value, {}))
+
+    def test_missing_dot_or_space_is_recognized_not_repaired(self) -> None:
+        blocks = self.convert_lines(
+            ("4.4.1 (Değişik:RG-18/2/2022-31754) İple erişim", self.INDENT, 9, False),
+            ("donanımı kullanılarak yapılan çalışmalarda", self.LEFT, 9, False),
+            ("4.1.3.1.Risk değerlendirmesi göz önünde", self.INDENT, 9, False),
+            context={"1": "EK-II", "2": "4."})
+        self.assertEqual([b.context["3"] for b in blocks], ["4.4.1.", "4.1.3.1."])
+        self.assertTrue(blocks[0].markdown.startswith("### 4.4.1\n\n(Değişik"))
+        self.assertFalse(blocks[1].markdown.startswith("#"))
+
+    def test_decimal_numbers_outside_turkish_structure_are_unchanged(self) -> None:
+        self.assertIsNone(heading_level("1.1. Definitions", {}))
+        self.assertEqual(heading_level("1.1 Definitions", {}), 2)
+        annex = {"1": "EK-I", "2": "1."}
+        for value in ["4.1.1’de belirtilen", "30.11.2012 Tarihli", "1,25 Katı"]:
+            with self.subTest(value=value):
+                self.assertIsNone(heading_level(value, annex))
+
+    def test_section_name_need_not_be_bold(self) -> None:
+        blocks = self.convert_lines(
+            ("ÜÇÜNCÜ BÖLÜM", self.LEFT, 9, False),
+            ("Risk Değerlendirmesi Aşamaları", self.LEFT, 9, False),
+            ("Risk değerlendirmesi", self.INDENT, 9, True),
+            ("MADDE 7 – (1) Risk değerlendirmesi yapılır.", self.INDENT, 9, False), context={})
+        self.assertEqual([b.kind for b in blocks], ["heading", "section_title", "article_title", "heading"])
+        self.assertEqual(blocks[0].metadata["title"], "Risk Değerlendirmesi Aşamaları")
+
+    def test_titles_cross_page_boundary(self) -> None:
+        words, styles = TurkishLayoutTests.page(("Dokümantasyonun yenilenmesi", self.INDENT, 9, True))
+        last = text_blocks(words, Config(), [], self.LEFT)
+        label_titles(last, styles, [])
+        words, styles = TurkishLayoutTests.page(("MADDE 12 – (1) Risk değerlendirmesi;", self.INDENT, 9, False))
+        first = text_blocks(words, Config(), [], self.LEFT)
+        label_titles(first, styles, [], last[-1])
+        self.assertEqual(first[0].metadata["title"], "Dokümantasyonun yenilenmesi")
+
+    def test_italic_notes_after_typed_rule_end_before_annex(self) -> None:
+        words, styles = TurkishLayoutTests.page(
+            ("MADDE 17 – (1) Bu Yönetmelik hükümlerini Bakan yürütür.", self.INDENT, 9, False),
+            ("____________", self.INDENT, 9, False),
+            ("(1) Bu değişiklik yayımı tarihinde", self.INDENT, 9, False),
+            ("yürürlüğe girer.", self.LEFT, 9, False),
+            ("EK - I", 280, 9, True))
+        rows = sorted({w["top"] for w in words})
+        layout = Layout(body_size=9)
+        self.assertEqual(separate_footnotes(words, styles, [], layout, Config())[1], [])
+        for item in words:
+            if item["top"] in rows[2:4]:
+                styles[item["id"]]["italic"] = True
+        body, notes, _ = separate_footnotes(words, styles, [], layout, Config())
+        self.assertEqual([n.metadata["number"] for n in notes], [1])
+        self.assertEqual(" ".join(w["text"] for w in body[-3:]), "EK - I")
+
+    def test_execution_article_closes_article_context(self) -> None:
+        context: dict[str, str] = {"1": "DÖRDÜNCÜ BÖLÜM"}
+        blocks = self.convert_lines(
+            ("MADDE 17 – (1) Bu Yönetmelik hükümlerini Çalışma Bakanı yürütür.", self.INDENT, 9, False),
+            context=context)
+        self.assertEqual(blocks[0].context["2"], "MADDE 17")
+        self.assertEqual(context, {"1": "DÖRDÜNCÜ BÖLÜM"})
+
+
+
+class PageBreakTableTests(unittest.TestCase):
+    """Sayfada bölünen tablolar; örnekler İş Ekipmanları (18318) EK-III tablolarından."""
+
+    HEIGHT = 842.0
+
+    def table(self, rows: list[tuple[float, float, list[str]]], bold_rows: tuple[int, ...] = (),
+              x: tuple[float, ...] = (100, 200, 300)) -> tuple[list[Block], list[Word], list[str]]:
+        """Her satır: (üst, alt, hücre metinleri); boş metin boş hücredir."""
+        words: list[Word] = []
+        styles: dict[int, Style] = {}
+        frames = []
+        for r, (top, bottom, texts) in enumerate(rows):
+            cells = [(x[c], top, x[c+1], bottom) for c in range(len(texts))]
+            frames.append(SimpleNamespace(cells=cells, bbox=(x[0], top, x[-1], bottom)))
+            for c, value in enumerate(texts):
+                for i, text in enumerate(value.split()):
+                    item = word(len(words), text, x=x[c] + 5 + i * 12, y=max(top, 30) + 1)
+                    styles[item["id"]] = Style(size=9, bold=r in bold_rows, italic=False)
+                    words.append(item)
+        found = SimpleNamespace(rows=frames, columns=list(x[:-1]),
+                                bbox=(x[0], rows[0][0], x[-1], rows[-1][1]))
+        page = SimpleNamespace(height=self.HEIGHT, find_tables=lambda settings: [found])
+        page.filter = lambda test: page
+        issues: list[str] = []
+        blocks, remaining = extract_tables(page, words, Config(), issues, styles)
+        for block in blocks:
+            self.assertEqual(emitted_text(asdict(block)), " ".join(w["text"] for w in block.words))
+        return blocks, remaining, issues
+
+    def test_bold_first_row_becomes_header(self) -> None:
+        rows = [(100, 140, ["EKİPMAN ADI", "KONTROL"]), (140, 180, ["Forklift", "1 Yıl"])]
+        block = self.table(rows, bold_rows=(0,))[0][0]
+        self.assertEqual(block.markdown.splitlines()[0], "| EKİPMAN ADI | KONTROL |")
+        self.assertEqual(block.metadata["header"], ["EKİPMAN ADI", "KONTROL"])
+        for bold_rows in [(), (0, 1)]:
+            with self.subTest(bold_rows=bold_rows):
+                block = self.table(rows, bold_rows=bold_rows)[0][0]
+                self.assertTrue(block.markdown.startswith("| Column 1 | Column 2 |"))
+                self.assertNotIn("header", block.metadata)
+
+    def test_single_row_is_kept_only_at_page_edge(self) -> None:
+        cut = self.table([(10, 61, ["Endüstriyel kapılar", "1 Yıl"])])
+        self.assertEqual((len(cut[0]), cut[1]), (1, []))
+        middle = self.table([(400, 440, ["Endüstriyel kapılar", "1 Yıl"])])
+        self.assertEqual((middle[0], len(middle[1])), ([], 4))
+
+    def test_cut_row_inherits_header_and_caption(self) -> None:
+        old = self.table([(686, 773, ["EKİPMAN ADI", "KONTROL"]), (796, 847, ["", "Standartlarda süre"])],
+                         bold_rows=(0,))[0][0]
+        old.metadata["caption"] = "Tablo-5: Endüstriyel raflar"
+        new = self.table([(10, 61, ["Endüstriyel kapılar", "belirtilmemişse 1 Yıl"])])[0][0]
+        issues: list[str] = []
+        link_table(new, old, self.HEIGHT, issues)
+        self.assertTrue(new.metadata["continues_previous_page"] and new.metadata["first_row_continues"])
+        self.assertEqual(new.metadata["header"], ["EKİPMAN ADI", "KONTROL"])
+        self.assertEqual(new.metadata["caption"], "Tablo-5: Endüstriyel raflar")
+        self.assertEqual(issues, ["table_row_continues_from_previous_page"])
+
+    def test_row_moved_whole_leaves_no_empty_row_and_is_not_joined(self) -> None:
+        old = self.table([(700, 805, ["Elektrik", "1 Yıl"]), (805, 900, ["", ""])])[0][0]
+        self.assertEqual(old.metadata["rows"], 1)
+        new = self.table([(20, 115, ["Paratoner", "1 Yıl"]), (115, 148, ["Akümülatör", "1 Yıl"])])[0][0]
+        link_table(new, old, self.HEIGHT, [])
+        self.assertTrue(new.metadata["continues_previous_page"])
+        self.assertNotIn("first_row_continues", new.metadata)
+
+    def test_cut_header_is_completed(self) -> None:
+        old = self.table([(743, 835, ["EKİPMAN ADI", "DÖNEM (Azami"])], bold_rows=(0,))[0][0]
+        new = self.table([(-42, 50, ["", "Süre)"]), (50, 72, ["Kren", "1 Yıl"])])[0][0]
+        link_table(new, old, self.HEIGHT, [])
+        self.assertEqual(new.metadata["header"], ["EKİPMAN ADI", "DÖNEM (Azami Süre)"])
+        self.assertTrue(new.metadata["first_row_completes_header"])
+
+    def test_different_columns_are_a_different_table(self) -> None:
+        old = self.table([(700, 740, ["a", "b"]), (740, 830, ["c", "d"])])[0][0]
+        new = self.table([(10, 100, ["e", "f"]), (100, 140, ["g", "h"])], x=(100, 230, 300))[0][0]
+        link_table(new, old, self.HEIGHT, [])
+        self.assertNotIn("continues_previous_page", new.metadata)
+
+    def test_caption_names_the_table_even_across_pages(self) -> None:
+        words, styles = TurkishLayoutTests.page(("Tablo-4: Tezgâhların kontrol süreleri", 200, 9, True))
+        caption = text_blocks(words, Config(), [], 100)
+        label_titles(caption, styles, [])
+        self.assertEqual(caption[0].kind, "table_title")
+        table = self.table([(28, 115, ["a", "b"]), (115, 148, ["c", "d"])])[0]
+        label_titles(table, {}, [], caption[0])
+        self.assertEqual(table[0].metadata["caption"], "Tablo-4: Tezgâhların kontrol süreleri")
+
+    def test_space_characters_decide_word_boundaries(self) -> None:
+        calls: list[dict[str, object]] = []
+        for text, flow in [("süre bir yıl", True), ("aralıksızmetin", False)]:
+            page = SimpleNamespace(chars=[{"text": c} for c in text],
+                                   extract_words=lambda **options: calls.append(options) or [])
+            read_words(page)
+            self.assertEqual(calls[-1]["use_text_flow"], flow)
+            self.assertEqual(calls[-1]["x_tolerance_ratio"], 0.35 if flow else None)
+
 
 
 if __name__ == "__main__":

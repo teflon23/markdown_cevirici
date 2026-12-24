@@ -25,8 +25,12 @@ import unicodedata
 import pdfplumber
 from pypdf import PdfReader
 
+from legal_structure import (DECIMAL_ITEM, TR_ARTICLE, TR_TABLE, close_article, heading_level,
+                             is_name_text, names_section, open_marker, split_marker, title_label)
+
 LOG = logging.getLogger("pdf_ingest")
 BOLD_FONT = re.compile(r"bold|black|heavy", re.IGNORECASE)
+ITALIC_FONT = re.compile(r"italic|oblique", re.IGNORECASE)
 # Printed page numbers: 25, and Turkish consolidated-law forms 11652-1, 11667/11682-1.
 PAGE_NUMBER = re.compile(r"\d{1,5}(?:[-/]\d{1,5})*")
 TOP_PAGE_NUMBER = "top:<page-number>"
@@ -57,6 +61,7 @@ class Style(TypedDict):
     """Typography of one word; used to classify lines, never to change text."""
     size: float
     bold: bool
+    italic: bool
 
 
 @dataclass(frozen=True)
@@ -153,8 +158,16 @@ def text_of(words: Iterable[Word]) -> str:
 
 
 def read_words(page: Any) -> tuple[list[Word], dict[int, Style]]:
-    """Keep ligatures and duplicate glyphs; audit instead of deduplicating."""
-    extracted = page.extract_words(x_tolerance=2, y_tolerance=3, keep_blank_chars=False,
+    """Keep ligatures and duplicate glyphs; audit instead of deduplicating.
+
+    When the page stores its own space characters, they decide where words end, in
+    the order they were written: justified cells stretch letters ("s t a n d a r t")
+    and overlap digits with the space before them. Otherwise only gaps can decide.
+    """
+    spaces = sum(str(c["text"]).isspace() for c in page.chars)
+    explicit = spaces >= len(page.chars) * 0.05
+    extracted = page.extract_words(x_tolerance=2, x_tolerance_ratio=0.35 if explicit else None,
+                                   use_text_flow=explicit, y_tolerance=3, keep_blank_chars=False,
                                    expand_ligatures=False, return_chars=True)
     words: list[Word] = []
     styles: dict[int, Style] = {}
@@ -163,8 +176,9 @@ def read_words(page: Any) -> tuple[list[Word], dict[int, Style]]:
                           top=float(w["top"]), bottom=float(w["bottom"])))
         chars = w["chars"]
         bold = sum(bool(BOLD_FONT.search(str(c.get("fontname", "")))) for c in chars)
+        italic = sum(bool(ITALIC_FONT.search(str(c.get("fontname", "")))) for c in chars)
         styles[i] = Style(size=round(statistics.median(float(c["size"]) for c in chars), 1),
-                          bold=bold * 2 > len(chars))
+                          bold=bold * 2 > len(chars), italic=italic * 2 > len(chars))
     return words, styles
 
 
@@ -251,8 +265,10 @@ def separate_footnotes(words: list[Word], styles: dict[int, Style], rules: list[
                        config: Config) -> tuple[list[Word], list[Block], list[Word]]:
     """Split page-end notes from the body; returns body, note blocks, separator words.
 
-    Both signals are required: a separator (drawn rule or a line of dashes) and
-    only smaller-than-body type below it, opening with a note number.
+    A separator (drawn rule or a line of dashes) is always required, and the lines
+    below it must open with a note number. They are notes if all of them are in
+    smaller-than-body type, or, after typed dashes only, while they stay italic:
+    regulations print notes in body size, followed by a table or an annex.
     """
     lines = lines_of(words, config.line_tolerance)
     for index, line in enumerate(lines):
@@ -262,9 +278,14 @@ def separate_footnotes(words: list[Word], styles: dict[int, Style], rules: list[
         notes = lines[index+1:] if typed_rule else lines[index:]
         if not (typed_rule or drawn_rule) or not notes:
             continue
+        after: list[list[Word]] = []
         if any(statistics.median(styles[w["id"]]["size"] for w in note) > layout.body_size - 0.5
                for note in notes):
-            continue
+            italic = 0
+            while typed_rule and italic < len(notes) and all(
+                    styles[w["id"]]["italic"] for w in notes[italic]):
+                italic += 1
+            notes, after = notes[:italic], notes[italic:]
         blocks: list[Block] = []
         number = 0
         for note in notes:
@@ -280,16 +301,30 @@ def separate_footnotes(words: list[Word], styles: dict[int, Style], rules: list[
         if blocks:
             for block in blocks:
                 block.bbox = bounds(block.words)
-            body = [w for body_line in lines[:index] for w in body_line]
+            body = [w for body_line in lines[:index] + after for w in body_line]
             return body, blocks, list(line) if typed_rule else []
     return words, [], []
 
 
-def extract_tables(page: Any, words: list[Word], config: Config,
-                   issues: list[str]) -> tuple[list[Block], list[Word]]:
+def at_page_edge(bbox: BBox, height: float) -> bool:
+    """Frames of tables cut by a page break are drawn into the unprinted margin."""
+    return bbox[1] < height * 0.045 or bbox[3] > height * 0.95
+
+
+def is_header_row(rows: list[list[list[Word]]], styles: dict[int, Style]) -> bool:
+    """Every column opens in bold in the first row, and no longer does in the second."""
+    def opens_bold(cells: list[list[Word]]) -> bool:
+        return all(cell and styles[cell[0]["id"]]["bold"] for cell in cells)
+    return (bool(styles) and len(rows[0]) >= 2 and opens_bold(rows[0])
+            and (len(rows) == 1 or not opens_bold(rows[1])))
+
+
+def extract_tables(page: Any, words: list[Word], config: Config, issues: list[str],
+                   styles: dict[int, Style] | None = None) -> tuple[list[Block], list[Word]]:
     """Assign tokens to geometric cells exactly once; fall back on ambiguity.
 
-    Generic headers prevent promoting the first data row into a false header.
+    Generic headers prevent promoting the first data row into a false header; a
+    source row becomes the header only on typographic evidence (is_header_row).
     Merged-cell topology is retained in metadata and requires visual review.
     """
     blocks: list[Block] = []
@@ -301,7 +336,10 @@ def extract_tables(page: Any, words: list[Word], config: Config,
     tables = sorted(geometry.find_tables(config.table_settings),
                     key=lambda t: (-(t.bbox[2]-t.bbox[0])*(t.bbox[3]-t.bbox[1])))
     for table in tables:
-        if len(table.rows) < 2 or len(table.columns) < 2:
+        if len(table.columns) < 2:
+            continue
+        # A lone row is a table only where a page break cut it off.
+        if len(table.rows) < 2 and not at_page_edge(table.bbox, page.height):
             continue
         local = [w for w in words if inside(w, table.bbox)]
         if not local:
@@ -328,72 +366,77 @@ def extract_tables(page: Any, words: list[Word], config: Config,
         ordered: list[Word] = []
         grid: list[list[str]] = []
         topology: list[dict[str, Any]] = []
+        cell_rows: list[list[list[Word]]] = []
+        spans = [(row.bbox[1], row.bbox[3]) if hasattr(row, "bbox") else (0.0, 0.0) for row in table.rows]
+        filled = [r for r in range(len(table.rows)) if any(assigned.get((r, c)) for c in range(len(table.rows[r].cells)))]
         ncols = max(len(row.cells) for row in table.rows)
         for r, row in enumerate(table.rows):
+            # A row moved whole to the next page leaves its empty frame behind.
+            if not filled[0] <= r <= filled[-1]:
+                continue
             output_row: list[str] = []
+            cell_rows.append([])
             for c in range(ncols):
                 cell_words = [w for line in lines_of(assigned.get((r, c), []),
                                                     config.line_tolerance) for w in line]
                 ordered.extend(cell_words)
+                cell_rows[-1].append(cell_words)
                 output_row.append(escape_text(text_of(cell_words)))
                 cell = row.cells[c] if c < len(row.cells) else None
-                topology.append({"row": r, "column": c, "bbox": cell,
+                topology.append({"row": r - filled[0], "column": c, "bbox": cell,
                                  "word_ids": [w["id"] for w in cell_words]})
                 if cell is None:
                     issues.append("merged_or_missing_table_cell")
             grid.append(output_row)
-        markdown = "| " + " | ".join(f"Column {c+1}" for c in range(ncols)) + " |\n"
-        markdown += "| " + " | ".join("---" for _ in range(ncols)) + " |\n"
-        markdown += "\n".join("| " + " | ".join(row) + " |" for row in grid)
-        blocks.append(Block("table", ordered, markdown, tuple(table.bbox),
-                            metadata={"cells": topology, "generated_header": True,
-                                      "rows": len(grid), "columns": ncols}))
+        has_header = is_header_row(cell_rows, styles or {})
+        header = grid[0] if has_header else [f"Column {c+1}" for c in range(ncols)]
+        markdown = "\n".join("| " + " | ".join(row) + " |" for row in
+                             [header, ["---"] * ncols, *grid[1 if has_header else 0:]])
+        metadata: dict[str, Any] = {
+            "cells": topology, "generated_header": not has_header, "rows": len(grid), "columns": ncols,
+            "frame": {"x": sorted({round(cell[0]) for _, _, cell in cells} | {round(table.bbox[2])}),
+                      "first_row": spans[0], "last_row": spans[-1], "last_row_empty": filled[-1] < len(spans)-1}}
+        if has_header:
+            metadata["header"] = [text_of(cell) for cell in cell_rows[0]]
+        notes = [r for r, row in enumerate(cell_rows)
+                 if sum(cell is not None for cell in table.rows[r + filled[0]].cells) == 1
+                 and re.match(r"\(\d+\)", text_of(row[0]))]
+        if notes:
+            metadata["note_rows"] = notes
+        blocks.append(Block("table", ordered, markdown, tuple(table.bbox), metadata=metadata))
         consumed.update(w["id"] for w in local)
         issues.append("table_layout_requires_review")
     return blocks, [w for w in words if w["id"] not in consumed]
 
 
-# Turkish legislation (mevzuat) markers. Upper-case MADDE only: lower-case "madde"
-# is how running text refers to other articles ("25 inci maddesine göre").
-TR_SECTION = re.compile(r"[A-ZÇĞİÖŞÜ]+(?:\s+[A-ZÇĞİÖŞÜ]+)?\s+BÖLÜM")
-TR_ARTICLE = re.compile(r"((?:(?:GEÇİCİ|EK)\s+)?MADDE\s+\d+(?:/[A-ZÇĞİÖŞÜ])?)\s*[-–—]")
-INLINE_MARKER = re.compile(
-    r"^((?:(?:GEÇİCİ|EK)\s+)?MADDE\s+\d+(?:/[A-ZÇĞİÖŞÜ])?\s*[-–—]"
-    r"|\(\d+\)|\d+\.|\d+\)|\([a-z]+\)|[a-zçğıöşü]\))\s+(\S.*)$")
+def link_table(table: Block, previous: Block | None, height: float, issues: list[str]) -> None:
+    """Join the first table of a page to the one that ended the page before it.
 
-
-def split_marker(text: str) -> tuple[str, str] | None:
-    """Split a leading legal marker from the body that follows it on the same line."""
-    match = INLINE_MARKER.match(text)
-    return (match.group(1), match.group(2)) if match else None
-
-
-def heading_level(text: str, context: dict[str, str]) -> int | None:
-    """Recognize anchored legal markers; never match inline article references."""
-    if re.fullmatch(r"(?:CHAPTER|TITLE|PART|ANNEX)\s+[IVXLCDM\d]+(?:\s*[:–—-].*)?",
-                    text, re.IGNORECASE):
-        return 1
-    if TR_SECTION.fullmatch(text):
-        return 1
-    if re.fullmatch(r"Article\s+\d+(?:\.\d+)*[a-z]?", text, re.IGNORECASE):
-        return 2
-    if TR_ARTICLE.match(text):
-        return 2
-    if re.match(r"^\d+\.\d+(?:\.\d+)*\s+\S", text):
-        return min(3, text.split()[0].count(".") + 1)
-    if re.match(r"^(?:\(\d+\)|\d+\.)\s+", text):
-        return 3
-    marker = re.match(r"^\(([a-z]+)\)\s+", text)
-    if marker:
-        value = marker.group(1)
-        if re.fullmatch(r"[ivxlcdm]+", value) and (len(value) > 1 or "4" in context):
-            return 5
-        return 4
-    if re.match(r"^[a-zçğıöşü]\)\s+", text):
-        return 4
-    if re.match(r"^\d+\)\s+", text):
-        return 5 if "4" in context else 4
-    return None
+    Pages stay separate in Markdown and evidence. The link, caption and column names
+    are metadata, so that a consumer never sees a row without its headings.
+    """
+    if previous is None or previous.kind != "table":
+        return
+    old, new = previous.metadata["frame"], table.metadata["frame"]
+    if len(old["x"]) != len(new["x"]) or any(abs(a-b) > 3 for a, b in zip(old["x"], new["x"])):
+        return
+    table.metadata["continues_previous_page"] = True
+    # A cut row is framed on both pages, at the same height and past the printed area.
+    same_height = abs((old["last_row"][1]-old["last_row"][0]) - (new["first_row"][1]-new["first_row"][0])) <= 1.5
+    cut = not old["last_row_empty"] and same_height and new["first_row"][0] < height * 0.045
+    if cut:
+        table.metadata["first_row_continues"] = True
+        issues.append("table_row_continues_from_previous_page")
+    if "caption" in previous.metadata:
+        table.metadata["caption"] = previous.metadata["caption"]
+    if "header" in previous.metadata and "header" not in table.metadata:
+        table.metadata["header"] = list(previous.metadata["header"])
+        if cut and previous.metadata["rows"] == 1:
+            # The header itself was cut: complete the column names.
+            table.metadata["first_row_completes_header"] = True
+            rest = table.markdown.splitlines()[2]
+            cells = [unescape_text(c.strip()) for c in re.split(r"(?<!\\)\|", rest)[1:-1]]
+            table.metadata["header"] = [canonical(f"{a} {b}") for a, b in zip(table.metadata["header"], cells)]
 
 
 def text_blocks(words: list[Word], config: Config, issues: list[str],
@@ -418,13 +461,15 @@ def text_blocks(words: list[Word], config: Config, issues: list[str],
         if large_horizontal_gap:
             issues.append("possible_columns_or_unruled_table")
         level = heading_level(value, {})
-        special = level is not None
+        item = DECIMAL_ITEM.match(value)
+        special = level is not None or item is not None
         indented = left is not None and is_indented(line, left)
         # Centered lines of one title share a block; an indented paragraph never joins them.
         centered = indented and bounds(line)[0] - left > size * 4
         opens = indented and not (centered and previous is not None and
                                   bounds(previous)[0] - left > size * 4)
-        wrapped_marker = left is not None and not indented and level is not None and level >= 3
+        wrapped_marker = (left is not None and not indented and
+                          (item is not None or (level is not None and level >= 3)))
         if wrapped_marker:
             issues.append("marker_at_margin_kept_as_running_text")
             special = False
@@ -437,41 +482,59 @@ def text_blocks(words: list[Word], config: Config, issues: list[str],
             issues.append("line_final_hyphen_preserved")
         current.extend(line)
         previous = line
-        previous_special = special and split_marker(value) is None
+        # An indented (or dotted) decimal item wraps like any paragraph.
+        wraps = item is not None and (left is not None or item.group(0).rstrip().endswith("."))
+        previous_special = special and not wraps and split_marker(value) is None
     if current:
         result.append(Block("text", current, "", bounds(current), metadata=metadata))
     return result
 
 
+def is_name(block: Block) -> bool:
+    return block.kind == "text" and is_name_text(text_of(block.words))
+
+
 def is_title(block: Block, styles: dict[int, Style]) -> bool:
-    """A short all-bold line group that is neither a marker nor an amendment note."""
-    value = text_of(block.words)
-    lettered = [w for w in block.words if re.search(r"[^\W\d_]", w["text"])]
-    return (block.kind == "text" and bool(lettered) and len(block.words) <= 40
-            and heading_level(value, {}) is None and not value.startswith("(")
-            and not value.endswith((".", ";", ":"))
-            and all(styles[w["id"]]["bold"] for w in lettered))
+    """A name printed entirely in bold."""
+    return is_name(block) and all(styles[w["id"]]["bold"] for w in block.words
+                                  if re.search(r"[^\W\d_]", w["text"]))
 
 
-def label_titles(blocks: list[Block], styles: dict[int, Style], issues: list[str]) -> None:
-    """Attach titles forward: they precede the article (or follow the section) they name."""
+def label_titles(blocks: list[Block], styles: dict[int, Style], issues: list[str],
+                 previous: Block | None = None) -> None:
+    """Attach titles forward: they precede the article (or follow the section) they name.
+
+    `previous` is the last body block of the preceding page.
+    """
+    if previous and previous.metadata.get("title_at_page_end") and blocks:
+        if TR_ARTICLE.match(text_of(blocks[0].words)):
+            blocks[0].metadata["title"] = title_label(text_of(previous.words))
     for index, block in enumerate(blocks):
+        before = blocks[index-1] if index else previous
+        if block.kind == "table" and before and before.kind == "table_title":
+            block.metadata["caption"] = text_of(before.words)
+        section = text_of(before.words) if before else ""
+        # The line after BÖLÜM or EK is its name even when it is not printed in bold.
+        if names_section(section) and is_name(block):
+            block.kind = "section_title"
+            block.metadata["section"] = section
+            if index and before:
+                before.metadata["title"] = title_label(text_of(block.words))
+            continue
+        following = blocks[index+1] if index + 1 < len(blocks) else None
+        if is_name(block) and (TR_TABLE.fullmatch(text_of(block.words)) or (
+                following and following.kind == "table" and is_title(block, styles))):
+            block.kind = "table_title"
+            continue
         if not is_title(block, styles):
             continue
-        before = text_of(blocks[index-1].words) if index else ""
-        following = blocks[index+1] if index + 1 < len(blocks) else None
         article = TR_ARTICLE.match(text_of(following.words)) if following else None
-        if article:
+        if article and following:
             block.kind = "article_title"
             block.metadata["article"] = article.group(1)
-            # Drop trailing note references ("Konseyi10", "Yürürlük (1) (2)") from the label only.
-            assert following is not None
-            following.metadata["title"] = re.sub(r"(?:\s*\(\d+\)|(?<=[^\W\d_])\d{1,3})+$", "",
-                                                 text_of(block.words))
-        elif TR_SECTION.fullmatch(before):
-            block.kind = "section_title"
-            blocks[index-1].metadata["title"] = text_of(block.words)
+            following.metadata["title"] = title_label(text_of(block.words))
         elif following is None or following.kind == "footnote":
+            block.metadata["title_at_page_end"] = True
             issues.append("title_at_page_end_requires_review")
 
 
@@ -480,30 +543,19 @@ def assemble_blocks(blocks: list[Block], context: dict[str, str], issues: list[s
     for block in blocks:
         if block.kind == "text":
             value = text_of(block.words)
-            level = None if block.metadata.get("running_text") else heading_level(value, context)
-            if level:
-                clause = split_marker(value)
-                title = clause[0] if clause else value
-                if clause and re.match(r"^\([ivxlcdm]\)$", title):
-                    issues.append("ambiguous_single_roman_or_letter_marker")
-                if title == "1)" and context.get("4") == "k)":
-                    issues.append("ambiguous_digit_one_or_letter_l_marker")
-                for key in list(context):
-                    if int(key) >= level:
-                        del context[key]
-                article = TR_ARTICLE.match(title)
-                context[str(level)] = article.group(1) if article else title
+            marker = None if block.metadata.get("running_text") else open_marker(value, context)
+            if marker:
+                issues.extend(marker.issues)
                 block.kind = "heading"
-                block.metadata["level"] = level
-                block.markdown = "#" * level + " " + escape_text(title)
-                if clause:
-                    block.markdown += "\n\n" + escape_text(clause[1])
-                    first_clause = re.match(r"\(\d+\)(?=\s)", clause[1])
-                    if article and first_clause:
-                        context["3"] = first_clause.group(0)
+                block.metadata["level"] = marker.level
+                # A joined marker stays inline: adding its missing space would change the source.
+                block.markdown = escape_text(value) if marker.joined else (
+                    "#" * marker.level + " " + escape_text(marker.title))
+                if marker.body is not None:
+                    block.markdown += "\n\n" + escape_text(marker.body)
             else:
                 block.markdown = escape_text(value)
-        elif block.kind in ("article_title", "section_title"):
+        elif block.kind in ("article_title", "section_title", "table_title"):
             block.markdown = escape_text(text_of(block.words))
         elif block.kind == "footnote":
             # A note belongs to its reference, not to the article that ends the page.
@@ -513,6 +565,8 @@ def assemble_blocks(blocks: list[Block], context: dict[str, str], issues: list[s
         block.context = context.copy()
         if block.kind == "article_title":
             block.context = {k: v for k, v in context.items() if k == "1"} | {"2": block.metadata["article"]}
+        if block.kind == "heading":
+            close_article(text_of(block.words), context)
 
 
 def emitted_text(block: dict[str, Any]) -> str:
@@ -520,7 +574,8 @@ def emitted_text(block: dict[str, Any]) -> str:
     md = block["markdown"]
     if block["kind"] == "table":
         values: list[str] = []
-        for row in md.splitlines()[2:]:
+        rows = md.splitlines()
+        for row in rows[2:] if block["metadata"]["generated_header"] else rows[:1] + rows[2:]:
             # Our escaping always escapes source pipes; unescaped pipes delimit cells.
             cells = re.split(r"(?<!\\)\|", row)[1:-1]
             values.extend(unescape_text(c.strip()) for c in cells)
@@ -561,6 +616,7 @@ def convert(source: Path, output: Path, config: Config) -> int:
     source_hash = sha256(output / "source.pdf")
     page_reports: list[dict[str, Any]] = []
     context: dict[str, str] = {}
+    previous_block: Block | None = None
     (output / "review").mkdir()
     # PdfReader caches document objects; content evidence itself is streamed.
     with (output / "source.pdf").open("rb") as independent_stream, \
@@ -610,7 +666,7 @@ def convert(source: Path, output: Path, config: Config) -> int:
                 issues.append("graphics_or_diagram_semantics_require_review")
             kept, excluded = separate_noise(words, page.height, layout.noise, config, page.width)
             try:
-                tables, remaining = extract_tables(page, kept, config, issues)
+                tables, remaining = extract_tables(page, kept, config, issues, styles)
             except Exception as error:
                 LOG.warning("Table extraction failed on page %d: %s", number, error)
                 issues.append("table_extraction_failed_fallback_to_text")
@@ -632,8 +688,11 @@ def convert(source: Path, output: Path, config: Config) -> int:
                 blocks.extend(text_blocks(group, config, issues, left))
             blocks.extend(footnotes)
             blocks.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
-            label_titles(blocks, styles, issues)
+            if blocks and blocks[0].kind == "table":
+                link_table(blocks[0], previous_block, page.height, issues)
+            label_titles(blocks, styles, issues, previous_block)
             assemble_blocks(blocks, context, issues)
+            previous_block = next((b for b in reversed(blocks) if b.kind != "footnote"), previous_block)
             if number > 1 and blocks and blocks[0].kind == "text":
                 issues.append("page_boundary_continuation_requires_review")
             for block in blocks:
